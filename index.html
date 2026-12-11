@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manhua Offline Reader</title>
+<style>
+  :root{--bg:#111318;--card:#1b1e26;--line:#2a2e39;--text:#e8eaf0;--mute:#8b90a0;--accent:#6c8cff;--danger:#ff6b6b}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,Segoe UI,Roboto,sans-serif}
+  .wrap{max-width:820px;margin:0 auto;padding:18px}
+  h1{font-size:22px;margin:4px 0 14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px}
+  textarea{width:100%;min-height:84px;background:#0f1116;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:10px;font-size:14px;resize:vertical}
+  button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:10px 16px;font-size:14px;cursor:pointer}
+  button.ghost{background:transparent;border:1px solid var(--line);color:var(--text)}
+  button.danger{background:transparent;border:1px solid var(--danger);color:var(--danger)}
+  button:disabled{opacity:.5;cursor:default}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
+  label.chk{font-size:13px;color:var(--mute);display:flex;gap:6px;align-items:center}
+  .bar{height:8px;background:#0f1116;border-radius:99px;overflow:hidden;margin-top:10px;display:none}
+  .bar>div{height:100%;width:0;background:var(--accent);transition:width .2s}
+  #status{font-size:13px;color:var(--mute);margin-top:8px;white-space:pre-wrap}
+  .item{display:flex;gap:10px;align-items:center;padding:10px 0;border-top:1px solid var(--line)}
+  .item:first-child{border-top:0}
+  .item .t{flex:1;min-width:0;cursor:pointer}
+  .item .t b{display:block;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .item .t small{color:var(--mute)}
+  #reader{position:fixed;inset:0;background:#000;overflow-y:auto;display:none;z-index:10}
+  #reader .top{position:sticky;top:0;background:rgba(17,19,24,.92);backdrop-filter:blur(6px);padding:8px 12px;display:flex;gap:10px;align-items:center;z-index:2}
+  #reader .top span{flex:1;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #pages{max-width:900px;margin:0 auto}
+  #pages img{display:block;width:100%;height:auto}
+  .empty{color:var(--mute);font-size:14px;padding:6px 0}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>📖 Manhua Offline Reader</h1>
+
+  <div class="card">
+    <div style="font-size:14px;margin-bottom:8px">Paste chapter link(s), one per line:</div>
+    <textarea id="links" placeholder="https://example.com/manhua/chapter-1"></textarea>
+    <div class="row">
+      <button id="dl">Download for offline</button>
+      <label class="chk"><input type="checkbox" id="all"> Include all images (don't filter)</label>
+    </div>
+    <div class="bar" id="bar"><div id="fill"></div></div>
+    <div id="status"></div>
+    <div style="font-size:12px;color:var(--mute);margin-top:8px">Needs internet only while downloading. Reading saved chapters works fully offline.</div>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <b>Offline library</b><small id="usage" style="color:var(--mute)"></small>
+    </div>
+    <div id="lib"></div>
+  </div>
+</div>
+
+<div id="reader">
+  <div class="top"><button class="ghost" id="close">← Back</button><span id="rtitle"></span></div>
+  <div id="pages"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let db;
+
+function openDB(){
+  return new Promise((res, rej) => {
+    const r = indexedDB.open("manhua-offline", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("chapters", {keyPath:"id"});
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+const tx = (mode) => db.transaction("chapters", mode).objectStore("chapters");
+const getAll = () => new Promise(r => { const q = tx("readonly").getAll(); q.onsuccess = () => r(q.result); });
+const getOne = id => new Promise(r => { const q = tx("readonly").get(id); q.onsuccess = () => r(q.result); });
+const putOne = v => new Promise((res, rej) => { const q = tx("readwrite").put(v); q.onsuccess = res; q.onerror = () => rej(q.error); });
+const delOne = id => new Promise(r => { const q = tx("readwrite").delete(id); q.onsuccess = r; });
+
+function setStatus(t){ $("status").textContent = t; }
+function setProgress(p){ $("bar").style.display = p == null ? "none" : "block"; if (p != null) $("fill").style.width = (p*100)+"%"; }
+
+const PROXIES = [
+  u => "https://corsproxy.io/?url=" + encodeURIComponent(u),
+  u => "https://api.allorigins.win/raw?url=" + encodeURIComponent(u),
+  u => "https://api.codetabs.com/v1/proxy?quest=" + encodeURIComponent(u)
+];
+const ROUTES = [u => u, ...PROXIES];
+let goodRoute = 0;
+
+async function timedFetch(url, ms){
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), ms || 25000);
+  try { return await fetch(url, {signal: c.signal}); } finally { clearTimeout(t); }
+}
+
+async function viaAny(url, check){
+  let last;
+  const order = [goodRoute, ...ROUTES.map((_, i) => i).filter(i => i !== goodRoute)];
+  for (const i of order){
+    try {
+      const r = await timedFetch(ROUTES[i](url));
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const out = await check(r);
+      if (out){ goodRoute = i; return out; }
+    } catch(e){ last = e; }
+  }
+  throw last || new Error("Download failed");
+}
+
+async function fetchText(url){
+  return viaAny(url, async r => { const t = await r.text(); return t.length > 200 ? t : null; });
+}
+
+function extractImages(html, base, includeAll){
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const found = [];
+  const add = u => {
+    if (!u) return;
+    u = u.trim().replace(/\\\//g, "/");
+    if (!u || u.startsWith("data:")) return;
+    try { u = new URL(u, base).href; } catch { return; }
+    if (!found.includes(u)) found.push(u);
+  };
+  const attrs = ["data-src","data-original","data-lazy-src","data-echo","data-url","src"];
+  doc.querySelectorAll("img").forEach(img => {
+    for (const a of attrs){ const v = img.getAttribute(a); if (v){ add(v); break; } }
+    const ss = img.getAttribute("srcset");
+    if (ss) add(ss.split(",").pop().trim().split(" ")[0]);
+  });
+  // image URLs hidden inside scripts / JSON
+  const re = /https?:\\?\/\\?\/[^"'\s<>\\]+?\.(?:jpe?g|png|webp)(?:\?[^"'\s<>\\]*)?/gi;
+  (html.match(re) || []).forEach(add);
+
+  let list = found.filter(u => /\.(jpe?g|png|webp|avif)(\?|$)/i.test(u) || /\/(img|image|images|upload|uploads|chapter|comic)\//i.test(u));
+  if (includeAll) return list.length ? list : found;
+
+  list = list.filter(u => !/(logo|icon|avatar|banner|sprite|favicon|button|loading|placeholder|thumb|cover)/i.test(u));
+  // chapter pages usually share one folder: keep the biggest folder group
+  const groups = {};
+  list.forEach(u => { const k = u.replace(/[?#].*$/, "").replace(/\/[^\/]*$/, ""); (groups[k] = groups[k] || []).push(u); });
+  let best = [];
+  Object.values(groups).forEach(g => { if (g.length > best.length) best = g; });
+  return best.length >= 2 ? best : list;
+}
+
+async function downloadImage(url, ref){
+  for (let i = 0; i < 2; i++){
+    try {
+      return await viaAny(url, async r => {
+        const b = await r.blob();
+        return (b.size >= 500 && !/text|html|json/i.test(b.type)) ? b : null;
+      });
+    } catch(e){ await new Promise(r => setTimeout(r, 700)); }
+  }
+  return null;
+}
+
+async function downloadChapter(link, includeAll, tag){
+  setStatus(tag + "Reading page…");
+  const html = await fetchText(link);
+  const title = (html.match(/<title[^>]*>([^<]*)/i) || [,"Chapter"])[1].replace(/\s+/g," ").trim() || link;
+  const urls = extractImages(html, link, includeAll);
+  if (!urls.length) throw new Error("No images found on this page. The site may load pages with JavaScript (see notes).");
+  const pages = new Array(urls.length);
+  let done = 0, idx = 0, failed = 0;
+  async function worker(){
+    while (idx < urls.length){
+      const i = idx++;
+      const b = await downloadImage(urls[i], link);
+      if (b) pages[i] = b; else failed++;
+      done++;
+      setProgress(done / urls.length);
+      setStatus(`${tag}${title}\nDownloading page ${done} of ${urls.length}…`);
+    }
+  }
+  await Promise.all(Array.from({length: 3}, worker));
+  const ok = pages.filter(Boolean);
+  if (!ok.length) throw new Error("All images failed to download.");
+  await putOne({id: link, title, url: link, added: Date.now(), pages: ok});
+  return {title, count: ok.length, failed};
+}
+
+$("dl").onclick = async () => {
+  const links = $("links").value.split(/\s+/).map(s => s.trim()).filter(s => /^https?:\/\//i.test(s));
+  if (!links.length){ setStatus("Paste at least one link starting with http:// or https://"); return; }
+  $("dl").disabled = true;
+  const msgs = [];
+  for (let i = 0; i < links.length; i++){
+    const tag = links.length > 1 ? `[${i+1}/${links.length}] ` : "";
+    try {
+      const r = await downloadChapter(links[i], $("all").checked, tag);
+      msgs.push(`✅ ${r.title} — ${r.count} pages` + (r.failed ? ` (${r.failed} failed)` : ""));
+    } catch(e){
+      msgs.push(`❌ ${links[i]}\n   ${e.message}`);
+    }
+  }
+  setProgress(null);
+  setStatus(msgs.join("\n"));
+  $("dl").disabled = false;
+  renderLib();
+};
+
+async function renderLib(){
+  const all = (await getAll()).sort((a, b) => b.added - a.added);
+  const lib = $("lib");
+  lib.innerHTML = "";
+  if (!all.length) lib.innerHTML = '<div class="empty">Nothing saved yet.</div>';
+  all.forEach(c => {
+    const d = document.createElement("div");
+    d.className = "item";
+    const mb = (c.pages.reduce((s, b) => s + b.size, 0) / 1048576).toFixed(1);
+    d.innerHTML = `<div class="t"><b></b><small>${c.pages.length} pages · ${mb} MB</small></div>`;
+    d.querySelector("b").textContent = c.title;
+    d.querySelector(".t").onclick = () => openReader(c.id);
+    const del = document.createElement("button");
+    del.className = "danger"; del.textContent = "Delete";
+    del.onclick = async () => { if (confirm("Delete this chapter from offline storage?")){ await delOne(c.id); renderLib(); } };
+    d.appendChild(del);
+    lib.appendChild(d);
+  });
+  if (navigator.storage && navigator.storage.estimate){
+    const e = await navigator.storage.estimate();
+    $("usage").textContent = `Used ${(e.usage/1048576).toFixed(0)} MB`;
+  }
+}
+
+let urlsInUse = [], curId = null;
+async function openReader(id){
+  const c = await getOne(id);
+  if (!c) return;
+  curId = id;
+  $("rtitle").textContent = c.title;
+  const box = $("pages");
+  box.innerHTML = "";
+  urlsInUse = c.pages.map(b => URL.createObjectURL(b));
+  urlsInUse.forEach(u => { const im = document.createElement("img"); im.src = u; im.loading = "lazy"; box.appendChild(im); });
+  $("reader").style.display = "block";
+  const saved = parseFloat(localStorage.getItem("pos:" + id) || "0");
+  setTimeout(() => { const r = $("reader"); r.scrollTop = saved * (r.scrollHeight - r.clientHeight); }, 300);
+}
+$("reader").addEventListener("scroll", () => {
+  if (!curId) return;
+  const r = $("reader");
+  const max = r.scrollHeight - r.clientHeight;
+  if (max > 0) localStorage.setItem("pos:" + curId, (r.scrollTop / max).toFixed(4));
+});
+$("close").onclick = () => {
+  $("reader").style.display = "none";
+  $("pages").innerHTML = "";
+  urlsInUse.forEach(u => URL.revokeObjectURL(u));
+  urlsInUse = []; curId = null;
+};
+
+openDB().then(d => { db = d; renderLib(); if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); });
+if ("serviceWorker" in navigator && location.protocol.startsWith("http")) navigator.serviceWorker.register("sw.js").catch(() => {});
+</script>
+</body>
+</html>
